@@ -333,6 +333,14 @@ input:focus { border-color: var(--primary); }
 .banner .btn { flex: none; white-space: nowrap; }
 .fab { white-space: nowrap; }
 
+.game-card-wrap { position: relative; }
+.game-card-wrap .game-card-name { padding-right: 40px; overflow-wrap: anywhere; }
+.game-card-wrap > .icon-btn { position: absolute; top: 40px; right: 8px; width: 40px; height: 40px; }
+.pick-game { display: flex; align-items: center; gap: 12px; }
+.pick-game input { width: 22px; height: 22px; flex: none; accent-color: var(--neg); }
+.pick-game span { min-width: 0; display: flex; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.btn.danger { background: #c62828; color: #fff; }
+
 </style>
 </head>
 <body>
@@ -478,8 +486,14 @@ window.App = window.App || {};
       return persist();
     },
     remove(id) {
-      data.games = data.games.filter((g) => g.id !== id);
-      return persist();
+      return App.store.removeMany([id]);
+    },
+    removeMany(ids) {
+      const before = data.games;
+      data.games = before.filter((g) => !ids.includes(g.id));
+      if (persist()) return true;
+      data.games = before;
+      return false;
     },
     exportJSON() {
       return JSON.stringify(data, null, 2);
@@ -1505,20 +1519,69 @@ window.App = window.App || {};
       h('main', { class: 'content stack' },
         h('button', { type: 'button', class: 'btn primary block lg', onclick: () => go('/new') }, '＋ Tạo trận mới'),
         games.length
-          ? h('section', { class: 'stack-sm' }, h('h3', { class: 'section-title' }, 'Các trận đã lưu'), games.map(GameCard))
+          ? h('section', { class: 'stack-sm' }, h('div', { class: 'row between' },
+              h('h3', { class: 'section-title' }, 'Các trận đã lưu'),
+              games.length > 1 ? h('button', { type: 'button', class: 'btn outline sm', onclick: openDeleteGames }, 'Xoá nhiều') : null),
+            games.map(GameCard))
           : h('div', { class: 'empty' }, h('div', { class: 'empty-icon' }, '🂡'), h('p', null, 'Chưa có trận nào. Bấm “Tạo trận mới” để bắt đầu.'))));
   }
 
   function GameCard(game) {
     const mode = App.getMode(game.modeId);
     const t = App.game.totals(game);
-    return h('button', { type: 'button', class: 'game-card', onclick: () => go('/game/' + game.id) },
+    const card = h('button', { type: 'button', class: 'game-card', onclick: () => go('/game/' + game.id) },
       h('div', { class: 'row between' },
         h('span', { class: 'badge' }, mode ? `${mode.icon} ${mode.name}` : game.modeId),
         h('small', { class: 'muted' }, `${roundLabels(game, mode).count} ván · ${fmtDate(game.updatedAt)}`)),
       h('div', { class: 'game-card-name' }, game.name),
       h('div', { class: 'mini-totals' }, game.players.map((p) =>
         h('span', { class: cx('mini', t[p.id] > 0 && 'pos', t[p.id] < 0 && 'neg') }, p.name, ' ', h('b', null, fmt(t[p.id]))))));
+    return h('div', { class: 'game-card-wrap' }, card,
+      h('button', {
+        type: 'button', class: 'icon-btn sm', 'aria-label': `Xoá trận ${game.name}`, title: 'Xoá trận',
+        onclick: () => {
+          if (!confirm(`Xoá trận "${game.name}"? Không thể hoàn tác.`)) return;
+          if (App.store.remove(game.id)) ui.toast('Đã xoá trận');
+          render();
+        },
+      }, '🗑'));
+  }
+
+  /* ---- Chọn và xoá nhiều trận ---- */
+  function openDeleteGames() {
+    const games = App.store.list();
+    const picked = new Set();
+    ui.openSheet((api) => {
+      const all = picked.size === games.length;
+      return {
+        title: 'Xoá trận đã lưu',
+        body: h('div', { class: 'stack-sm' },
+          h('button', {
+            type: 'button', class: 'btn outline sm',
+            onclick: () => { if (all) picked.clear(); else games.forEach((g) => picked.add(g.id)); api.rerender(); },
+          }, all ? 'Bỏ chọn tất cả' : 'Chọn tất cả'),
+          games.map((g) => {
+            const mode = App.getMode(g.modeId);
+            return h('label', { class: 'menu-item pick-game' },
+              h('input', { type: 'checkbox', checked: picked.has(g.id), onchange: (e) => { if (e.target.checked) picked.add(g.id); else picked.delete(g.id); api.rerender(); } }),
+              h('span', null, h('b', null, g.name),
+                h('small', { class: 'muted' }, `${mode ? mode.name : g.modeId} · ${roundLabels(g, mode).count} ván · ${fmtDate(g.updatedAt)}`)));
+          })),
+        footer: h('div', { class: 'row gap' },
+          h('button', { type: 'button', class: 'btn ghost', onclick: api.close }, 'Huỷ'),
+          h('button', {
+            type: 'button', class: 'btn danger', disabled: picked.size === 0,
+            onclick: () => {
+              const n = picked.size;
+              if (!confirm(`Xoá ${n} trận đã chọn? Không thể hoàn tác.`)) return;
+              const ok = App.store.removeMany([...picked]);
+              api.close();
+              if (ok) ui.toast(`Đã xoá ${n} trận`);
+              render();
+            },
+          }, picked.size ? `Xoá ${picked.size} trận` : 'Xoá')),
+      };
+    });
   }
 
   function openHomeMenu() {
@@ -1539,7 +1602,7 @@ window.App = window.App || {};
     if (window.caches) {
       caches.keys()
         .then((keys) => {
-          const v = keys.filter((k) => k.startsWith('so-diem-bai-')).map((k) => k.slice(12)).sort().pop();
+          const v = keys.filter((k) => k.startsWith('so-diem-bai-')).map((k) => k.slice(12)).sort((a, b) => a.slice(1) - b.slice(1)).pop();
           el.textContent = `Phiên bản: ${v || 'chưa cài offline'}`;
         })
         .catch(() => { el.textContent = 'Phiên bản: không rõ'; });
