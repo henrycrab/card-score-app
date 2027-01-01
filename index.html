@@ -321,6 +321,18 @@ input:focus { border-color: var(--primary); }
 }
 .burn-btn.on { background: var(--warn); border-color: var(--warn); color: #fff; }
 
+/* Thanh nút dưới: 3 nút vẫn vừa màn hình hẹp */
+.fab-bar { gap: 8px; }
+.fab { padding: 0 18px; font-size: 16px; }
+.fab.secondary { padding: 0 14px; }
+.seat-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 400px) {
+  .fab { padding: 0 14px; font-size: 15px; }
+  .fab.secondary { padding: 0 11px; }
+}
+.banner .btn { flex: none; white-space: nowrap; }
+.fab { white-space: nowrap; }
+
 </style>
 </head>
 <body>
@@ -398,7 +410,7 @@ window.App = window.App || {};
  * Tuỳ chọn:
  *   icon, description, seatOrdered (bool), setupHint,
  *   configFields: [{ key, label, type:'number'|'select'|'toggle'|'heading', min, max, step, options, help }]
- *   renderBanner(game)                      -> HTMLElement hiển thị dưới bảng tổng điểm
+ *   renderBanner(game, actions)             -> HTMLElement hiển thị dưới bảng tổng điểm; actions: { reorder() }
  *   roundLabel(round)                       -> string nhãn riêng (mục không tính là 1 ván) | null
  *   quickActions: [{ label, open(ctx) }]    -> nút nhanh ở màn hình trận;
  *                                              ctx: { game, players, config, save(input, toastMsg) }
@@ -492,16 +504,19 @@ window.App = window.App || {};
 /*
  * Logic trận đấu, độc lập với chế độ chơi.
  * Mỗi ván lưu: input (dữ liệu nhập), config (bản chụp cấu hình lúc ghi), deltas (điểm +/- từng người).
+ * và seats (thứ tự ngồi lúc ghi). Điểm luôn gắn với id người chơi, không gắn với vị trí ngồi.
+ * Mục có kind = 'adjust' là điểm ghi riêng (không phải 1 ván), dùng được ở mọi chế độ:
+ *   input = { scores: {[playerId]: number}, note: string }
  * => Đổi cấu hình giữa trận chỉ áp dụng cho ván mới; sửa ván cũ vẫn dùng cấu hình của chính ván đó.
  */
 (function (App) {
   'use strict';
   const { uid, clone, round2 } = App;
 
-  function compute(game, input, config) {
+  function compute(game, input, config, players = game.players) {
     const mode = App.getMode(game.modeId);
     try {
-      const res = mode.computeRound(input, App.resolveConfig(mode, config), game.players);
+      const res = mode.computeRound(input, App.resolveConfig(mode, config), players);
       if (!res || !res.ok) return { ok: false, error: (res && res.error) || 'Dữ liệu chưa hợp lệ' };
       const deltas = {};
       game.players.forEach((p) => { deltas[p.id] = round2(res.deltas[p.id] || 0); });
@@ -510,6 +525,16 @@ window.App = window.App || {};
       return { ok: false, error: e.message };
     }
   }
+
+  function computeAdjust(game, input) {
+    const deltas = {};
+    game.players.forEach((p) => { deltas[p.id] = round2(Number(input.scores[p.id]) || 0); });
+    if (!Object.values(deltas).some((v) => v !== 0)) return { ok: false, error: 'Chưa nhập điểm cho ai' };
+    const note = (input.note || '').trim();
+    return { ok: true, deltas, details: note ? [note] : [] };
+  }
+
+  const seatsOf = (game) => game.players.map((p) => p.id);
 
   App.game = {
     create({ modeId, name, players, config }) {
@@ -527,6 +552,34 @@ window.App = window.App || {};
     },
 
     compute,
+    computeAdjust,
+
+    /** Người chơi xếp theo thứ tự ngồi lúc ghi ván (ván chưa lưu seats thì theo thứ tự hiện tại) */
+    playersOf(game, round) {
+      if (!round || !round.seats) return game.players;
+      const at = (p) => { const i = round.seats.indexOf(p.id); return i < 0 ? Infinity : i; };
+      return [...game.players].sort((a, b) => (at(a) === at(b) ? 0 : at(a) - at(b)));
+    },
+
+    /** Đổi vị trí ngồi: chỉ ảnh hưởng ván ghi sau. Không đụng tới điểm đã ghi. */
+    reorderPlayers(game, ids) {
+      const before = seatsOf(game);
+      if (ids.length !== before.length || !before.every((id) => ids.includes(id))) throw new Error('Danh sách người chơi không khớp');
+      game.rounds.forEach((r) => { if (!r.seats) r.seats = [...before]; });
+      game.players = ids.map((id) => game.players.find((p) => p.id === id));
+    },
+
+    /** Ghi điểm riêng cho từng người (không tính là 1 ván) */
+    addAdjust(game, input) {
+      const res = computeAdjust(game, input);
+      if (!res.ok) throw new Error(res.error);
+      const round = {
+        id: uid(), kind: 'adjust', seats: seatsOf(game), config: {}, input: clone(input),
+        deltas: res.deltas, details: res.details, createdAt: Date.now(),
+      };
+      game.rounds.push(round);
+      return round;
+    },
 
     totals(game) {
       const t = {};
@@ -544,6 +597,7 @@ window.App = window.App || {};
       const round = {
         id: uid(),
         config: clone(App.resolveConfig(App.getMode(game.modeId), game.config)),
+        seats: seatsOf(game),
         input: clone(input),
         deltas: res.deltas,
         details: res.details,
@@ -556,7 +610,9 @@ window.App = window.App || {};
     updateRound(game, roundId, input) {
       const r = game.rounds.find((x) => x.id === roundId);
       if (!r) throw new Error('Không tìm thấy ván');
-      const res = compute(game, input, r.config);
+      const res = r.kind === 'adjust'
+        ? computeAdjust(game, input)
+        : compute(game, input, r.config, App.game.playersOf(game, r));
       if (!res.ok) throw new Error(res.error);
       Object.assign(r, { input: clone(input), deltas: res.deltas, details: res.details, updatedAt: Date.now() });
       return r;
@@ -648,6 +704,13 @@ window.App = window.App || {};
     let current = value == null ? null : value;
     const input = h('input', {
       type: 'number', inputmode: 'decimal', value: current == null ? '' : String(current), step: String(step), placeholder,
+      // Ghi nhận ngay khi đang gõ, để bấm − / + hoặc Lưu liền sau đó dùng đúng số vừa gõ
+      oninput: () => {
+        const raw = input.value.trim();
+        if (raw === '') { if (allowEmpty && !input.validity.badInput) { current = null; onChange(null); } return; }
+        const v = Number(raw);
+        if (Number.isFinite(v) && v === clamp(v)) { current = v; onChange(v); }
+      },
       onchange: () => {
         const raw = input.value.trim();
         if (raw === '' && allowEmpty) { current = null; onChange(null); return; }
@@ -659,7 +722,7 @@ window.App = window.App || {};
     });
     const bump = (d) => {
       const v = current == null
-        ? (Number.isFinite(min) ? min : 0)
+        ? (Number.isFinite(min) ? min : d)
         : clamp(App.round2(current + d));
       if (v === current) return;
       current = v; input.value = String(v); onChange(v);
@@ -837,9 +900,11 @@ window.App = window.App || {};
       { key: 'anCay', label: 'Bị ăn cây thường', min: 0 },
     ],
 
-    renderBanner(game) {
+    renderBanner(game, actions) {
       return h('div', { class: 'banner' },
-        h('div', { class: 'banner-title' }, 'Thứ tự ngồi · người sau ăn bài người trước'),
+        h('div', { class: 'row between' },
+          h('div', { class: 'banner-title' }, 'Thứ tự ngồi · người sau ăn bài người trước'),
+          h('button', { type: 'button', class: 'btn outline sm', onclick: actions.reorder }, '⇅ Đổi chỗ')),
         ui.seatChain(game.players));
     },
 
@@ -1425,7 +1490,7 @@ window.App = window.App || {};
     const labels = {};
     let count = 0;
     game.rounds.forEach((r) => {
-      const custom = mode && mode.roundLabel ? mode.roundLabel(r) : null;
+      const custom = r.kind === 'adjust' ? '± Điểm riêng' : mode && mode.roundLabel ? mode.roundLabel(r) : null;
       labels[r.id] = custom || `Ván ${++count}`;
     });
     return { labels, count };
@@ -1662,18 +1727,19 @@ window.App = window.App || {};
             h('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Tuỳ chọn trận', onclick: () => openGameMenu(game) }, '⋯'))),
         totalsBar),
       h('main', { class: 'content stack' },
-        mode.renderBanner ? mode.renderBanner(game) : null,
+        mode.renderBanner ? mode.renderBanner(game, { reorder: () => openReorder(game) }) : null,
         rounds.length
           ? h('div', { class: 'stack-sm' }, rounds.map((r) => RoundCard(game, mode, r, labels[r.id])))
           : h('div', { class: 'empty' }, h('div', { class: 'empty-icon' }, '🂠'), h('p', null, 'Chưa có ván nào. Bấm “Ghi ván” để bắt đầu.'))),
       h('div', { class: 'fab-bar' },
         (mode.quickActions || []).map((qa) => h('button', { type: 'button', class: 'fab secondary', onclick: () => qa.open(quickCtx) }, qa.label)),
+        h('button', { type: 'button', class: 'fab secondary', onclick: () => openAdjust(game) }, '± Điểm'),
         h('button', { type: 'button', class: 'fab', onclick: () => openRoundEditor(game, null, nextLabel) }, '＋ Ghi ' + nextLabel.toLowerCase())));
   }
 
   function RoundCard(game, mode, r, label) {
     const isRound = label.startsWith('Ván ');
-    return h('div', { class: cx('round-card', !isRound && 'side-entry'), role: 'button', tabindex: '0', onclick: () => openRoundEditor(game, r, label) },
+    return h('div', { class: cx('round-card', !isRound && 'side-entry'), role: 'button', tabindex: '0', onclick: () => (r.kind === 'adjust' ? openAdjust(game, r) : openRoundEditor(game, r, label)) },
       h('div', { class: 'row between round-head' },
         h('b', null, label),
         h('span', { class: 'row gap-sm' },
@@ -1700,16 +1766,17 @@ window.App = window.App || {};
   function openRoundEditor(game, round, label) {
     const mode = App.getMode(game.modeId);
     const config = App.resolveConfig(mode, round ? round.config : game.config);
+    const players = App.game.playersOf(game, round); // sửa ván cũ: dùng thứ tự ngồi lúc ghi
     const no = label || `Ván ${game.rounds.length + 1}`;
-    let input = round ? clone(round.input) : mode.newRoundInput(game.players, config);
+    let input = round ? clone(round.input) : mode.newRoundInput(players, config);
     const uiState = {};
     let previewEl;
     let saveBtn;
 
     const updatePreview = () => {
-      const res = App.game.compute(game, input, config);
+      const res = App.game.compute(game, input, config, players);
       previewEl.replaceChildren(res.ok
-        ? ui.deltaGrid(game.players, res.deltas, { seat: mode.seatOrdered })
+        ? ui.deltaGrid(players, res.deltas, { seat: mode.seatOrdered })
         : h('div', { class: 'error' }, '⚠ ' + res.error));
       saveBtn.disabled = !res.ok;
     };
@@ -1727,7 +1794,7 @@ window.App = window.App || {};
 
     const sheet = ui.openSheet((api) => {
       const ctx = {
-        players: game.players,
+        players,
         config,
         get input() { return input; },
         ui: uiState,
@@ -1740,7 +1807,10 @@ window.App = window.App || {};
       const configNote = round && !sameConfig(config, App.resolveConfig(mode, game.config))
         ? h('div', { class: 'note' }, 'Ván này tính theo cấu hình lúc ghi ván, không bị ảnh hưởng bởi cấu hình hiện tại.')
         : null;
-      const body = h('div', { class: 'stack' }, configNote, mode.renderRoundEditor(ctx));
+      const seatNote = mode.seatOrdered && players.some((p, i) => p !== game.players[i])
+        ? h('div', { class: 'note' }, 'Ván này dùng thứ tự ngồi lúc ghi ván, khác với thứ tự hiện tại.')
+        : null;
+      const body = h('div', { class: 'stack' }, configNote, seatNote, mode.renderRoundEditor(ctx));
       previewEl = h('div', { class: 'preview' });
       saveBtn = h('button', { type: 'button', class: 'btn primary', onclick: save }, round ? 'Lưu thay đổi' : 'Ghi ván');
       updatePreview();
@@ -1752,6 +1822,80 @@ window.App = window.App || {};
     }, { full: true });
   }
 
+  /* ---- Ghi điểm riêng cho từng người (ngoài ván) ---- */
+  function openAdjust(game, round) {
+    const mode = App.getMode(game.modeId);
+    const input = round ? clone(round.input) : { scores: {}, note: '' };
+    const sumEl = h('div', { class: 'sum-line' });
+    const saveBtn = h('button', { type: 'button', class: 'btn primary', onclick: save }, round ? 'Lưu thay đổi' : 'Ghi điểm');
+    const refresh = () => {
+      const res = App.game.computeAdjust(game, input);
+      const sum = App.round2(game.players.reduce((a, p) => a + (Number(input.scores[p.id]) || 0), 0));
+      sumEl.textContent = res.ok ? `Tổng cộng: ${fmt(sum)}` : res.error;
+      saveBtn.disabled = !res.ok;
+    };
+    function save() {
+      try {
+        if (round) App.game.updateRound(game, round.id, input);
+        else App.game.addAdjust(game, input);
+        App.store.save(game);
+        sheet.close();
+        ui.toast(round ? 'Đã sửa điểm riêng' : 'Đã ghi điểm riêng');
+        render();
+      } catch (e) { ui.toast(e.message); }
+    }
+    const sheet = ui.openSheet((api) => {
+      refresh();
+      return {
+        title: round ? 'Sửa: Điểm riêng' : 'Ghi điểm riêng',
+        body: h('div', { class: 'stack' },
+          h('p', { class: 'hint' }, 'Cộng hoặc trừ điểm cho từng người, ô trống là không đổi. Không tính là 1 ván. Nút ± để đổi dấu, giữ − / + để chạy nhanh.'),
+          h('section', { class: 'card-section' }, game.players.map((p, i) => h('div', { class: 'score-row' },
+            h('span', { class: 'pick-name' }, mode.seatOrdered ? h('i', { class: 'seat-no' }, i + 1) : null, p.name),
+            h('button', {
+              type: 'button', class: 'step-btn', 'aria-label': `Đổi dấu điểm của ${p.name}`,
+              onclick: () => { const v = Number(input.scores[p.id]) || 0; if (v) { input.scores[p.id] = -v; api.rerender(); } },
+            }, '±'),
+            ui.stepper(input.scores[p.id], (v) => { input.scores[p.id] = v; refresh(); }, { allowEmpty: true, placeholder: '0' })))),
+          h('input', { type: 'text', value: input.note || '', maxlength: '60', placeholder: 'Ghi chú (tuỳ chọn)', 'aria-label': 'Ghi chú', oninput: (e) => { input.note = e.target.value; } })),
+        footer: [sumEl, h('div', { class: 'row gap' }, h('button', { type: 'button', class: 'btn ghost', onclick: api.close }, 'Huỷ'), saveBtn)],
+      };
+    });
+  }
+
+  /* ---- Đổi vị trí ngồi ---- */
+  function openReorder(game) {
+    const mode = App.getMode(game.modeId);
+    const totals = App.game.totals(game);
+    const list = [...game.players];
+    ui.openSheet((api) => {
+      const move = (i, d) => { [list[i], list[i + d]] = [list[i + d], list[i]]; api.rerender(); };
+      return {
+        title: 'Đổi vị trí',
+        body: h('div', { class: 'stack' },
+          h('div', { class: 'note' }, 'Điểm đi theo từng người, không đổi khi đổi chỗ. Thứ tự mới áp dụng cho các ván ghi sau.'),
+          h('div', { class: 'stack-sm' }, list.map((p, i) => h('div', { class: 'player-row' },
+            h('i', { class: 'seat-no lg' }, i + 1),
+            h('b', { class: 'seat-name' }, p.name),
+            h('span', { class: 'muted' }, fmt(totals[p.id])),
+            h('button', { type: 'button', class: 'icon-btn', 'aria-label': `Đưa ${p.name} lên`, disabled: i === 0, onclick: () => move(i, -1) }, '↑'),
+            h('button', { type: 'button', class: 'icon-btn', 'aria-label': `Đưa ${p.name} xuống`, disabled: i === list.length - 1, onclick: () => move(i, 1) }, '↓')))),
+          mode.seatOrdered ? ui.seatChain(list) : null),
+        footer: h('div', { class: 'row gap' },
+          h('button', { type: 'button', class: 'btn ghost', onclick: api.close }, 'Huỷ'),
+          h('button', {
+            type: 'button', class: 'btn primary', onclick: () => {
+              App.game.reorderPlayers(game, list.map((p) => p.id));
+              App.store.save(game);
+              api.close();
+              ui.toast('Đã đổi vị trí');
+              render();
+            },
+          }, 'Lưu')),
+      };
+    });
+  }
+
   /* ---- Menu trận ---- */
   function openGameMenu(game) {
     const mode = App.getMode(game.modeId);
@@ -1759,6 +1903,7 @@ window.App = window.App || {};
       title: game.name,
       body: h('div', { class: 'menu' },
         mode.configFields.length ? h('button', { type: 'button', class: 'menu-item', onclick: () => { api.close(); openConfigEditor(game); } }, '⚙ Sửa cấu hình điểm') : null,
+        game.players.length > 1 ? h('button', { type: 'button', class: 'menu-item', onclick: () => { api.close(); openReorder(game); } }, '⇅ Đổi vị trí người chơi') : null,
         h('button', { type: 'button', class: 'menu-item', onclick: () => { api.close(); openRename(game); } }, '✎ Đổi tên trận / người chơi'),
         h('button', { type: 'button', class: 'menu-item', onclick: () => { api.close(); shareSummary(game); } }, '⧉ Sao chép bảng điểm'),
         h('button', {
@@ -1827,7 +1972,7 @@ window.App = window.App || {};
   function shareSummary(game) {
     const mode = App.getMode(game.modeId);
     const t = App.game.totals(game);
-    const lines = [`${game.name} (${mode.name}, ${game.rounds.length} ván)`];
+    const lines = [`${game.name} (${mode.name}, ${roundLabels(game, mode).count} ván)`];
     [...game.players].sort((a, b) => t[b.id] - t[a.id]).forEach((p, i) => lines.push(`${i + 1}. ${p.name}: ${fmt(t[p.id])}`));
     const text = lines.join('\n');
     const fallback = () => {

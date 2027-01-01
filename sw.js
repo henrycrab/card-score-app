@@ -1,6 +1,6 @@
 /* Service worker: cache toàn bộ file để app chạy offline.
    Khi sửa code, tăng VERSION để điện thoại tải bản mới. */
-const VERSION = 'v8';
+const VERSION = 'v9';
 const CACHE = 'so-diem-bai-' + VERSION;
 const FILES = ['./', 'index.html', 'manifest.webmanifest', 'icon.svg'];
 
